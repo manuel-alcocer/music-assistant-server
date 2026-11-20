@@ -68,7 +68,6 @@ from music_assistant_models.streamdetails import MultiPartPath, StreamMetadata
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
-    CONF_DSD_DOP,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_FLOW_MODE_SAMPLE_RATE,
@@ -146,6 +145,14 @@ from music_assistant.helpers.dop import (
     get_dop_sample_rate,
     get_dop_stream,
     is_dop_source,
+)
+from music_assistant.helpers.dsd import (
+    DsdOutputMode,
+    get_dsd_output_mode,
+    get_native_dsd_stream,
+    get_native_dsd_word_rate,
+    is_native_dsd_format,
+    native_dsd_flow_format,
 )
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
 from music_assistant.helpers.ffmpeg import (
@@ -581,8 +588,9 @@ class StreamsAudio:
         # so without this the handoff is a race the fade loses.
         self._crossfade_pending: dict[str, tuple[str, asyncio.Event]] = {}
         self._smart_fades_mixer: SmartFadesMixer | None = None
-        # queue_id -> number of DoP item streams running for it (see is_streaming_dop)
-        self._dop_streams: dict[str, int] = {}
+        # queue_id -> number of DSD (DoP or native) item streams running for it
+        # (see is_streaming_dsd)
+        self._dsd_streams: dict[str, int] = {}
         # serializes buffer preparation per queue item, so concurrent callers share
         # the single source (and the single capacity reselection) instead of racing
         self._audio_buffer_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
@@ -1397,6 +1405,13 @@ class StreamsAudio:
             )
         if (
             not overlay_active
+            and self.native_dsd_enabled_for_players(players)
+            and (word_rate := self._get_native_dsd_rate(start_streamdetails, players))
+        ):
+            # native DSD words, passed on untouched; never resampled or converted
+            return native_dsd_flow_format(word_rate)
+        if (
+            not overlay_active
             and self.dop_enabled_for_players(players)
             and (
                 dop_rate := self._get_dop_rate(start_streamdetails, supported_sample_rates, players)
@@ -1525,6 +1540,7 @@ class StreamsAudio:
         exact_seek: bool = False,
         dop: bool = False,
         dop_marker_state: DopMarkerState | None = None,
+        native_dsd: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -1543,9 +1559,33 @@ class StreamsAudio:
         :param prepared_buffer: Existing buffer that must be used without opening a new source.
         :param exact_seek: Preserve millisecond precision instead of user-seek quantization.
         :param dop: Send a DSD source as untouched DoP instead of decoding it to PCM.
+        :param dop_marker_state: DoP marker phase shared with the gapless tracks around it.
+        :param native_dsd: Send a DSD source as native DSD words; `pcm_format` must be the
+            native DSD format at its word rate (see helpers.dsd.native_dsd_flow_format).
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
+        if is_native_dsd_format(pcm_format):
+            # a native DSD stream only ever carries DSD words: anything decoded into it
+            # would reach the player as DSD bits, which is full-scale noise
+            if not native_dsd or self._native_dsd_item_rate(streamdetails) != (
+                pcm_format.sample_rate
+            ):
+                streamdetails.stream_error = True
+                msg = (
+                    f"{queue_item.name} can not stream as native DSD at "
+                    f"{pcm_format.sample_rate} words/s"
+                )
+                if raise_on_error:
+                    raise AudioError(msg)
+                self.logger.error("%s - skipping it", msg)
+                return
+            streamdetails.stream_error = False
+            async for chunk in self._get_dsd_queue_item_stream(
+                queue_item, pcm_format, seek_position, raise_on_error, DsdOutputMode.NATIVE
+            ):
+                yield chunk
+            return
 
         # streamdetails are cached and reused for retries; reset this before any
         # media-type-specific dispatch so AudioSource failures do not stick.
@@ -1566,8 +1606,13 @@ class StreamsAudio:
                 yield chunk
             return
         if dop and is_dop_source(streamdetails):
-            async for chunk in self._get_dop_queue_item_stream(
-                queue_item, pcm_format, seek_position, raise_on_error, dop_marker_state
+            async for chunk in self._get_dsd_queue_item_stream(
+                queue_item,
+                pcm_format,
+                seek_position,
+                raise_on_error,
+                DsdOutputMode.DOP,
+                dop_marker_state,
             ):
                 yield chunk
             return
@@ -2389,13 +2434,18 @@ class StreamsAudio:
             queue.queue_id, protocol_player
         )
         flow_player = protocol_player or self.mass.players.get_player(queue.queue_id)
-        # an overlay is mixed into the flow after this generator, which DoP can not survive
+        # a native DSD flow carries DSD words only (see helpers.dsd): every item in it is
+        # a DSD file at its word rate, anything else restarts the flow
+        flow_native_dsd = is_native_dsd_format(pcm_format)
+        # an overlay is mixed into the flow after this generator, which DSD can not survive
+        dsd_capable = flow_player is not None and not overlay_active(queue)
         flow_dop = (
-            flow_player is not None
-            and not overlay_active(queue)
-            and self.dop_enabled_for_players([flow_player])
+            dsd_capable and not flow_native_dsd and self.dop_enabled_for_players([flow_player])  # type: ignore[list-item]
         )
-        flow_dop_players = [flow_player] if flow_dop and flow_player is not None else []
+        native_dsd_enabled = dsd_capable and self.native_dsd_enabled_for_players(
+            [flow_player]  # type: ignore[list-item]
+        )
+        flow_dop_players = [flow_player] if flow_player is not None else []
         # markers keep alternating across gapless DoP tracks, see DopMarkerState
         dop_marker_state = DopMarkerState()
         # note: get_crossfade_mode() already falls back to standard when smart fades aren't
@@ -2457,6 +2507,7 @@ class StreamsAudio:
                     is_first_track=queue_track is start_queue_item,
                     dop_enabled=flow_dop,
                     dop_players=flow_dop_players,
+                    native_dsd_enabled=native_dsd_enabled,
                 ):
                     break
 
@@ -2479,8 +2530,10 @@ class StreamsAudio:
                     standard_crossfade_duration = self.mass.config.get_raw_core_config_value(
                         CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 8
                     )
-                # a fade mixes two tracks, which destroys DoP on either side of it
-                if flow_dop and self._dop_transition(queue.queue_id, queue_track):
+                # a fade mixes two tracks, which destroys DSD on either side of it
+                if flow_native_dsd or (
+                    flow_dop and self._dop_transition(queue.queue_id, queue_track)
+                ):
                     item_crossfade_mode = CrossfadeMode.DISABLED
                 if item_crossfade_mode != crossfade_mode:
                     self.logger.debug(
@@ -2647,11 +2700,15 @@ class StreamsAudio:
                     )
                     is not None
                 )
+                item_native_dsd = flow_native_dsd and (
+                    self._get_native_dsd_rate(queue_track.streamdetails, flow_dop_players)
+                    == pcm_format.sample_rate
+                )
                 if not item_dop:
                     # decoded PCM in between ends the DoP run: the next one starts afresh
                     dop_marker_state.phase = 0
-                if item_dop:
-                    # a prefetch holds decoded PCM, never the raw DSD that DoP needs
+                if item_dop or flow_native_dsd:
+                    # a prefetch holds decoded PCM, never the raw DSD that DSD output needs
                     await incoming_prefetcher.close()
                     item_stream = None
                 else:
@@ -2672,6 +2729,7 @@ class StreamsAudio:
                         prepared_buffer=incoming_audio_buffer,
                         dop=item_dop,
                         dop_marker_state=dop_marker_state,
+                        native_dsd=item_native_dsd,
                     )
 
                 # closing here releases the decoders on an early exit,
@@ -2954,6 +3012,7 @@ class StreamsAudio:
                 if (
                     len(crossfade_buffer) >= min_fade_out_size
                     # the next item may have changed into a DSD track since this one started
+                    and not flow_native_dsd
                     and not (flow_dop and self._dop_transition(queue.queue_id, queue_track))
                     and self.crossfade_allowed(
                         queue_track,
@@ -3167,42 +3226,56 @@ class StreamsAudio:
 
         DoP is only sent to a player that plays on its own and leaves the samples alone: a
         group mixes, resamples or re-encodes the shared stream for its members, and DSP or
-        a non-stereo channel mapping filters it, all of which turn DoP into noise.
+        a non-stereo channel mapping filters it, all of which turn DoP into noise. The
+        native DSD mode falls back to DoP, so it enables DoP too.
 
         :param players: The players consuming the stream.
         """
-        players = tuple(players)
-        return bool(players) and all(
-            self.mass.config.get_raw_player_config_value(player.player_id, CONF_DSD_DOP, False)
-            is True
-            and len(player.group_members) <= 1
-            and not self._player_processes_audio(player.player_id)
-            for player in players
+        return self._dsd_mode_enabled_for_players(
+            players, (DsdOutputMode.DOP, DsdOutputMode.NATIVE)
         )
 
-    def is_streaming_dop(self, queue_id: str) -> bool:
+    def native_dsd_enabled_for_players(self, players: Iterable[Player]) -> bool:
         """
-        Return whether a queue is streaming a DSD item as DoP right now.
+        Return whether every given player wants DSD as native DSD (when it takes the rate).
+
+        Same constraints as DoP: the player plays alone and leaves the samples alone.
+
+        :param players: The players consuming the stream.
+        """
+        return self._dsd_mode_enabled_for_players(players, (DsdOutputMode.NATIVE,))
+
+    def get_dsd_output_mode(self, player_id: str) -> DsdOutputMode:
+        """
+        Return the DSD output mode configured for a player, see helpers.dsd.
+
+        :param player_id: The player to look up.
+        """
+        return get_dsd_output_mode(self.mass, player_id)
+
+    def is_streaming_dsd(self, queue_id: str) -> bool:
+        """
+        Return whether a queue is streaming a DSD item as DoP or native DSD right now.
 
         Used to restart such a stream as decoded PCM when the player gets grouped, since
         the running stream keeps its format for the members that join it.
 
         :param queue_id: The queue to check.
         """
-        return self._dop_streams.get(queue_id, 0) > 0
+        return self._dsd_streams.get(queue_id, 0) > 0
 
-    def queue_item_plays_as_dop(self, queue_item: QueueItem) -> bool:
+    def queue_item_plays_as_dsd(self, queue_item: QueueItem) -> bool:
         """
-        Return whether a queue item will be streamed as DoP.
+        Return whether a queue item will be streamed as DoP or native DSD.
 
-        A DoP item is read straight from its file, so an AudioBuffer for it would hold
+        A DSD item is read straight from its file, so an AudioBuffer for it would hold
         decoded PCM nobody reads: for DSD128 that is 705.6 kHz / 32-bit, ~1.7 GB for a
         five minute track. Callers use this to skip creating that buffer. When the item
         ends up decoded after all (e.g. its DoP rate is not supported by the flow), the
         decode path creates the buffer on demand, so only the warm-up is lost.
 
         The output player is the active protocol player of the queue player. Before
-        playback has picked one, any linked protocol player with DoP enabled counts.
+        playback has picked one, any linked protocol player with DSD output enabled counts.
 
         :param queue_item: The queue item, with its streamdetails resolved.
         """
@@ -3226,13 +3299,19 @@ class StreamsAudio:
         ):
             return False
         return any(
-            self.dop_enabled_for_players([candidate])
-            and self._get_dop_rate(
-                streamdetails,
-                [rate for rate, _ in candidate.get_supported_sample_rates()],
-                [candidate],
+            (
+                self.native_dsd_enabled_for_players([candidate])
+                and self._get_native_dsd_rate(streamdetails, [candidate]) is not None
             )
-            is not None
+            or (
+                self.dop_enabled_for_players([candidate])
+                and self._get_dop_rate(
+                    streamdetails,
+                    [rate for rate, _ in candidate.get_supported_sample_rates()],
+                    [candidate],
+                )
+                is not None
+            )
             for candidate in candidates
         )
 
@@ -4928,6 +5007,7 @@ class StreamsAudio:
         is_first_track: bool,
         dop_enabled: bool = False,
         dop_players: Iterable[Player] = (),
+        native_dsd_enabled: bool = False,
     ) -> bool:
         """
         Return True if the upcoming queue track requires exiting the flow stream.
@@ -4951,7 +5031,9 @@ class StreamsAudio:
         :param flow_mode_sample_rate_conf: The flow mode sample rate config value.
         :param is_first_track: Whether this is the first track of the flow stream.
         :param dop_enabled: Whether the consuming player takes DSD as DoP.
-        :param dop_players: The players that must carry the DoP rate, see `_get_dop_rate`.
+        :param dop_players: The players that must carry the DoP rate (or the native DSD word
+            rate), see `_get_dop_rate` and `_get_native_dsd_rate`.
+        :param native_dsd_enabled: Whether the consuming player wants DSD as native DSD.
         """
         # live audio (radio, plugin or audio source) cannot be flowed; let the
         # queue controller fall back to single-item streaming for this item
@@ -4967,6 +5049,33 @@ class StreamsAudio:
 
         if is_first_track or queue_track.streamdetails is None:
             return False
+        dop_players = tuple(dop_players)
+        native_rate = (
+            self._get_native_dsd_rate(queue_track.streamdetails, dop_players)
+            if native_dsd_enabled
+            else None
+        )
+        if is_native_dsd_format(pcm_format):
+            # a native DSD flow can only carry DSD words at its own word rate
+            if native_rate == pcm_format.sample_rate:
+                return False
+            self.logger.info(
+                "Track %s (%s) can not continue the native DSD flow at %s words/s "
+                "- breaking out to restart flow stream",
+                queue_track.queue_item_id,
+                queue_track.name,
+                pcm_format.sample_rate,
+            )
+            return True
+        if native_rate is not None:
+            self.logger.info(
+                "DSD track %s (%s) plays as native DSD at %s words/s "
+                "- breaking out to restart flow stream",
+                queue_track.queue_item_id,
+                queue_track.name,
+                native_rate,
+            )
+            return True
         if dop_enabled and (
             dop_rate := self._get_dop_rate(
                 queue_track.streamdetails, supported_sample_rates, dop_players
@@ -5207,6 +5316,50 @@ class StreamsAudio:
         )
         return str(output_channels or "stereo").strip().lower() in {"left", "right", "mono"}
 
+    def _dsd_mode_enabled_for_players(
+        self, players: Iterable[Player], modes: tuple[DsdOutputMode, ...]
+    ) -> bool:
+        """
+        Return whether every given player has one of the DSD modes and plays DSD untouched.
+
+        :param players: The players consuming the stream.
+        :param modes: The DSD output modes that qualify.
+        """
+        players = tuple(players)
+        return bool(players) and all(
+            get_dsd_output_mode(self.mass, player.player_id) in modes
+            and len(player.group_members) <= 1
+            and not self._player_processes_audio(player.player_id)
+            for player in players
+        )
+
+    @staticmethod
+    def _native_dsd_item_rate(streamdetails: StreamDetails | None) -> int | None:
+        """Return the native DSD word rate of a stream, or None if it is no local DSF file."""
+        if streamdetails is None or not is_dop_source(streamdetails):
+            return None
+        return get_native_dsd_word_rate(streamdetails.audio_format)
+
+    def _get_native_dsd_rate(
+        self,
+        streamdetails: StreamDetails | None,
+        players: Iterable[Player] = (),
+    ) -> int | None:
+        """
+        Return the word rate a stream would play at as native DSD, or None if it can not.
+
+        :param streamdetails: Stream details of the item, if resolved.
+        :param players: Players that must take native DSD at that rate, see
+            `Player.supports_native_dsd_output`. At least one is required.
+        """
+        players = tuple(players)
+        word_rate = self._native_dsd_item_rate(streamdetails)
+        if word_rate is None or not players:
+            return None
+        if not all(player.supports_native_dsd_output(word_rate) for player in players):
+            return None
+        return word_rate
+
     def _get_dop_rate(
         self,
         streamdetails: StreamDetails | None,
@@ -5253,52 +5406,61 @@ class StreamsAudio:
             for mapping in media_item.provider_mappings
         )
 
-    async def _get_dop_queue_item_stream(
+    async def _get_dsd_queue_item_stream(
         self,
         queue_item: QueueItem,
         pcm_format: AudioFormat,
         seek_position: float,
         raise_on_error: bool,
+        mode: DsdOutputMode = DsdOutputMode.DOP,
         marker_state: DopMarkerState | None = None,
     ) -> AsyncGenerator[bytes]:
         """
-        Stream a DSD queue item as untouched DoP.
+        Stream a DSD queue item as untouched DoP or native DSD.
 
         Volume normalization, fades, speed changes and the audio buffer are all
-        bypassed: anything that alters the samples turns DoP into noise.
+        bypassed: anything that alters the samples turns DSD into noise.
 
         :param queue_item: The DSD queue item.
-        :param pcm_format: Flow PCM format, running at the DoP rate of the item.
+        :param pcm_format: Flow format, running at the DoP rate of the item (DoP) or being
+            the native DSD format at its word rate (native).
         :param seek_position: Start position in seconds.
         :param raise_on_error: Raise on stream errors instead of logging them.
+        :param mode: DoP or native DSD.
         :param marker_state: DoP marker phase shared with the gapless tracks around it.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
         assert isinstance(streamdetails.path, str)
+        native = mode == DsdOutputMode.NATIVE
+        label = "native DSD" if native else "DoP"
         logger = self.logger.getChild("queue_item_stream")
         streamdetails.volume_normalization_mode = VolumeNormalizationMode.DISABLED
         streamdetails.volume_normalization_gain_correct = None
         logger.info(
-            "Streaming %s (%s) as DoP at %s Hz",
+            "Streaming %s (%s) as %s at %s Hz",
             queue_item.name,
             streamdetails.uri,
+            label,
             pcm_format.sample_rate,
         )
         if (unused_buffer := streamdetails.buffer) is not None:
-            # DoP never reads decoded PCM: release any buffer warmed for this item
-            # before DoP was decided, instead of holding it until its inactivity timeout
+            # DSD output never reads decoded PCM: release any buffer warmed for this item
+            # before DSD output was decided, instead of holding it until its inactivity timeout
             streamdetails.buffer = None
             await unused_buffer.clear()
         bytes_received = 0
         finished = False
         next_buffer_triggered = False
         queue_id = queue_item.queue_id
-        self._dop_streams[queue_id] = self._dop_streams.get(queue_id, 0) + 1
+        self._dsd_streams[queue_id] = self._dsd_streams.get(queue_id, 0) + 1
+        source = (
+            get_native_dsd_stream(streamdetails.path, pcm_format.sample_rate, seek_position)
+            if native
+            else get_dop_stream(streamdetails.path, pcm_format, seek_position, marker_state)
+        )
         try:
-            async for chunk in get_dop_stream(
-                streamdetails.path, pcm_format, seek_position, marker_state
-            ):
+            async for chunk in source:
                 bytes_received += len(chunk)
                 if (
                     not next_buffer_triggered
@@ -5319,18 +5481,20 @@ class StreamsAudio:
             if bytes_received == 0:
                 queue_item.available = False
             if raise_on_error:
-                raise AudioError(f"DoP stream failed: {err}") from err
+                raise AudioError(f"{label} stream failed: {err}") from err
             logger.error(
-                "Error while streaming %s (%s) as DoP: %s",
+                "Error while streaming %s (%s) as %s: %s",
                 queue_item.name,
                 streamdetails.uri,
+                label,
                 err,
             )
         finally:
-            if (running := self._dop_streams.get(queue_id, 0) - 1) > 0:
-                self._dop_streams[queue_id] = running
+            await source.aclose()
+            if (running := self._dsd_streams.get(queue_id, 0) - 1) > 0:
+                self._dsd_streams[queue_id] = running
             else:
-                self._dop_streams.pop(queue_id, None)
+                self._dsd_streams.pop(queue_id, None)
             seconds_streamed = bytes_received / pcm_format.pcm_sample_size
             streamdetails.seconds_streamed = seconds_streamed
             self._notify_provider_streamed(streamdetails, finished, seconds_streamed)

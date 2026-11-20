@@ -205,9 +205,14 @@
     "dynamic_pin_channel_display_speaker": {
       "label": "Enter the code the device shows on screen or speaks aloud"
     },
-    "dsd_dop": {
-      "label": "Send DSD as DoP (DSD over PCM)",
-      "description": "Play local DSD files (.dsf) bit-perfect by packing them as DoP for a DAC that decodes it, instead of converting them to PCM. Only enable this when the DAC detects DoP and nothing in between alters the audio: no DSP, no volume normalization and the player volume at 100% (DSD tracks skip crossfades; set the volume on your amplifier). The DAC must support the DoP rate (176.4 kHz for DSD64, 352.8 kHz for DSD128). It only applies while the player plays on its own, not in a group."
+    "dsd_output": {
+      "label": "DSD output",
+      "description": "How local DSD files (.dsf) are sent while the player plays on its own (not in a group). Native DSD sends the DSD stream itself, bit-perfect, when the player declares native DSD at the file's rate (DSD64 travels as 88.2k words per second, DSD128 as 176.4k); otherwise it falls back to DoP, then to PCM. DoP packs DSD into PCM for a DAC that detects it (176.4 kHz for DSD64, 352.8 kHz for DSD128); only choose it when the DAC really does, or it plays full-scale noise. Either way nothing may alter the audio: no DSP and no volume normalization, and DSD tracks skip crossfades. DSD can not be scaled, so its volume is not set by Music Assistant: set it on your amplifier. Off converts DSD files to PCM.",
+      "options": {
+        "off": "Off (convert to PCM)",
+        "dop": "DoP (DSD over PCM)",
+        "native": "Native DSD (falls back to DoP)"
+      }
     }
   },
   "setup_flow": {

@@ -127,7 +127,9 @@ DSP_IRS_DIRNAME: Final[str] = "dsp_irs"
 # validating against this keeps a caller-supplied id from escaping the storage dir
 DSP_IR_ID_RE: Final = re.compile(r"^[a-z0-9]+$")
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
+# legacy boolean, superseded by CONF_DSD_OUTPUT (see helpers.dsd.get_dsd_output_mode)
 CONF_DSD_DOP: Final[str] = "dsd_dop"
+CONF_DSD_OUTPUT: Final[str] = "dsd_output"
 CONF_FLOW_MODE: Final[str] = "flow_mode"
 CONF_FLOW_MODE_SAMPLE_RATE: Final[str] = "flow_mode_sample_rate"
 CONF_LOG_LEVEL: Final[str] = "log_level"

@@ -91,11 +91,17 @@ from music_assistant_models.player import DeviceInfo
 from PIL import Image
 
 from music_assistant.constants import (
-    CONF_DSD_DOP,
+    CONF_DSD_OUTPUT,
     CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     HIDDEN_ANNOUNCE_VOLUME_CONFIG_ENTRIES,
 )
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.helpers.dsd import (
+    DSD_WORD_BITS,
+    DsdOutputMode,
+    is_native_dsd_format,
+    legacy_dsd_output_mode,
+)
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import MEDIA_IDENTITY_KEYS, Player, PlayerMedia
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError
@@ -427,11 +433,14 @@ class SendspinBasePlayer(Player):
                     is_group_leader
                     and client_id != self.player_id
                     and (active_queue := self.mass.players.get_active_queue(self)) is not None
-                    and self.mass.streams.audio.is_streaming_dop(active_queue.queue_id)
+                    and (
+                        self.mass.streams.audio.is_streaming_dsd(active_queue.queue_id)
+                        or self._streams_native_dsd()
+                    )
                 ):
                     # same task id: replaces any pending sync, which must not run first
                     self.mass.create_task(
-                        self._restart_dop_stream_for_group(group, active_queue.queue_id),
+                        self._restart_dsd_stream_for_group(group, active_queue.queue_id),
                         task_id=f"sendspin_membership_sync_{self.player_id}",
                         abort_existing=True,
                     )
@@ -873,6 +882,10 @@ class SendspinBasePlayer(Player):
         :param reason: Why the session stops, for logging.
         """
 
+    def _streams_native_dsd(self) -> bool:
+        """Return whether the playback session this player feeds runs as native DSD."""
+        return False
+
     async def _sync_membership_from_group(self, group: SendspinGroup) -> None:
         """
         Sync MA player group membership from authoritative group state.
@@ -889,27 +902,27 @@ class SendspinBasePlayer(Player):
             self._attr_group_members = desired_group_members
             self.update_state()
 
-    async def _restart_dop_stream_for_group(self, group: SendspinGroup, queue_id: str) -> None:
+    async def _restart_dsd_stream_for_group(self, group: SendspinGroup, queue_id: str) -> None:
         """
-        Restart a DoP stream as decoded PCM now that this player leads a group.
+        Restart a DSD (DoP or native) stream as decoded PCM now that this player leads a group.
 
-        The running stream would otherwise carry on as DoP for the members that join it,
+        The running stream would otherwise carry on as DSD for the members that join it,
         which resample or mix it, or can not decode it, and play it as full-scale noise.
-        The stream stops before the member is attached, so none of its DoP audio is
+        The stream stops before the member is attached, so none of its DSD audio is
         backfilled to the member. The queue then resumes at the same position, and the
-        new flow stream no longer qualifies for DoP because the player is grouped.
+        new flow stream no longer qualifies for DSD output because the player is grouped.
 
         :param group: The Sendspin group the member joined.
-        :param queue_id: The queue streaming DoP.
+        :param queue_id: The queue streaming DSD.
         """
         queue = self.mass.player_queues.get(queue_id)
         position = int(queue.corrected_elapsed_time) if queue is not None else 0
         self.logger.info(
-            "Player %s got grouped while streaming DSD as DoP, restarting as PCM at %ss",
+            "Player %s got grouped while streaming DSD, restarting as PCM at %ss",
             self.display_name,
             position,
         )
-        await self._stop_playback_session("grouped during DoP playback")
+        await self._stop_playback_session("grouped during DSD playback")
         await self._sync_membership_from_group(group)
         try:
             await self.mass.player_queues.seek(queue_id, position)
@@ -1393,6 +1406,9 @@ class SendspinPlayer(SendspinBasePlayer):
     control_features_pinned: bool = False
     # sample rate an automatic Sendspin format follows, set by the last playback session
     _session_sample_rate: int | None = None
+    # native DSD format (word rate, 32 bits, stereo) the running playback session streams;
+    # while set, the player role is kept in native DSD (see _apply_preferred_format)
+    _session_dsd_format: SendspinAudioFormat | None = None
 
     @property
     def requires_flow_mode(self) -> bool:
@@ -1423,6 +1439,110 @@ class SendspinPlayer(SendspinBasePlayer):
             and fmt.channels == 2
             and fmt.bit_depth >= 24
         )
+
+    def supports_native_dsd_output(self, word_rate: int) -> bool:
+        """
+        Return whether this client takes native DSD at the given word rate, on its own.
+
+        The client must declare the dsd format at exactly that word rate (DSD_U32_BE, stereo)
+        and must be alone in its Sendspin group: the stream of a group is shared, and a
+        member that does not take DSD would play the DSD bits as PCM, which is full-scale
+        noise. Like DoP, it only applies with the automatic Sendspin format.
+
+        :param word_rate: The DSD rate / 32.
+        """
+        player_role = self._player_role
+        dsd_codec = getattr(AudioCodec, "DSD", None)
+        if player_role is None or dsd_codec is None or not hasattr(player_role, "streams_dsd"):
+            # an aiosendspin without native DSD support
+            return False
+        config_value = self.config.get_value(
+            CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC
+        )
+        if config_value != SENDSPIN_FORMAT_AUTOMATIC:
+            return False
+        if [client.client_id for client in self.api.group.clients] != [self.player_id]:
+            return False
+        return any(
+            fmt.codec == dsd_codec
+            and fmt.sample_rate == word_rate
+            and fmt.bit_depth == DSD_WORD_BITS
+            and fmt.channels == 2
+            for fmt in player_role.get_supported_formats() or []
+        )
+
+    def native_dsd_ready(self, word_rate: int) -> bool:
+        """
+        Return whether the client is switched to native DSD at the given word rate right now.
+
+        A reconnect recreates the player role without the (never persisted) DSD format, and
+        any other format change ends it, so this is checked again before audio is sent.
+
+        :param word_rate: The DSD rate / 32 the session streams.
+        """
+        player_role = self._player_role
+        if player_role is None or not getattr(player_role, "streams_dsd", False):
+            return False
+        preferred_format = getattr(player_role, "preferred_format", None)
+        return (
+            getattr(player_role, "preferred_codec", None) == getattr(AudioCodec, "DSD", None)
+            and preferred_format is not None
+            and preferred_format.sample_rate == word_rate
+            and preferred_format.bit_depth == DSD_WORD_BITS
+            and preferred_format.channels == 2
+        )
+
+    def reapply_native_dsd(self) -> bool:
+        """
+        Switch the client to the native DSD format of the running session again.
+
+        :return: Whether the client takes it (False when the session streams no DSD).
+        """
+        dsd_format = self._session_dsd_format
+        player_role = self._player_role
+        if dsd_format is None or player_role is None:
+            return False
+        if not player_role.set_preferred_format(dsd_format, AudioCodec.DSD):
+            return False
+        return self.native_dsd_ready(dsd_format.sample_rate)
+
+    async def end_native_dsd_session(self) -> None:
+        """Return the client from native DSD to its normal (PCM) format."""
+        if self._session_dsd_format is None and not self._role_streams_dsd():
+            return
+        self._session_dsd_format = None
+        await self._apply_preferred_format()
+
+    def _role_streams_dsd(self) -> bool:
+        """Return whether the client's player role is set to native DSD."""
+        player_role = self._player_role
+        return player_role is not None and bool(getattr(player_role, "streams_dsd", False))
+
+    def _streams_native_dsd(self) -> bool:
+        """Return whether the playback session this player feeds runs as native DSD."""
+        return self.playback_session.native_dsd_word_rate is not None
+
+    async def restart_native_dsd_session(self, reason: str) -> None:
+        """
+        Stop a native DSD session the client no longer takes and resume the queue in place.
+
+        The restarted session decides afresh: native DSD if the client takes it again, else
+        DoP or decoded PCM.
+
+        :param reason: Why the session restarts, for logging.
+        """
+        queue = self.mass.players.get_active_queue(self)
+        position = int(queue.corrected_elapsed_time) if queue is not None else 0
+        self.logger.warning(
+            "Stopping native DSD on %s (%s), resuming at %ss", self.display_name, reason, position
+        )
+        await self._stop_playback_session(reason)
+        if queue is None:
+            return
+        try:
+            await self.mass.player_queues.seek(queue.queue_id, position)
+        except (InvalidCommand, PlayerUnavailableError) as err:
+            self.logger.warning("Could not resume %s after native DSD: %s", self.display_name, err)
 
     def __init__(
         self,
@@ -1785,8 +1905,12 @@ class SendspinPlayer(SendspinBasePlayer):
         Without a first item, the client's own default format is used.
         An explicitly configured Sendspin format is left as is.
 
+        A first item that plays as native DSD switches the client to the native DSD format
+        at its word rate instead, for as long as the session runs (see `native_dsd_ready`).
+
         :param start_streamdetails: Stream details of the first item of the session, if any.
         """
+        self._session_dsd_format = None
         if start_streamdetails is None:
             self._session_sample_rate = None
         else:
@@ -1794,6 +1918,11 @@ class SendspinPlayer(SendspinBasePlayer):
                 self, start_streamdetails=start_streamdetails
             )
             self._session_sample_rate = pcm_format.sample_rate
+            if is_native_dsd_format(pcm_format):
+                self._session_sample_rate = None
+                self._session_dsd_format = SendspinAudioFormat(
+                    sample_rate=pcm_format.sample_rate, bit_depth=DSD_WORD_BITS, channels=2
+                )
         await self._apply_preferred_format()
 
     async def on_group_content_takeover(self) -> object:
@@ -2062,6 +2191,9 @@ class SendspinPlayer(SendspinBasePlayer):
                     ConfigValueOption(SENDSPIN_FORMAT_AUTOMATIC),
                 ]
                 for fmt in supported_formats:
+                    if fmt.codec == getattr(AudioCodec, "DSD", None):
+                        # only selected while a session streams DSD, never as a PCM format
+                        continue
                     format_options.append(
                         ConfigValueOption(
                             format_to_option_value(fmt), title=format_to_display_string(fmt)
@@ -2084,10 +2216,13 @@ class SendspinPlayer(SendspinBasePlayer):
                 entries.append(sample_rate_entry)
                 entries.append(
                     ConfigEntry(
-                        key=CONF_DSD_DOP,
-                        type=ConfigEntryType.BOOLEAN,
+                        key=CONF_DSD_OUTPUT,
+                        type=ConfigEntryType.STRING,
                         category="protocol_generic",
-                        default_value=False,
+                        # players set up with the older "Send DSD as DoP" switch on get
+                        # native DSD, which falls back to DoP
+                        default_value=legacy_dsd_output_mode(self.mass, self.player_id).value,
+                        options=[ConfigValueOption(mode.value) for mode in DsdOutputMode],
                         depends_on=CONF_PREFERRED_SENDSPIN_FORMAT,
                         depends_on_value=SENDSPIN_FORMAT_AUTOMATIC,
                         advanced=True,
@@ -2371,6 +2506,18 @@ class SendspinPlayer(SendspinBasePlayer):
         if player_role is None:
             return
 
+        if (dsd_format := self._session_dsd_format) is not None:
+            # the running session streams native DSD: keep (or put back) the client in it,
+            # e.g. after a config change or a role that was recreated
+            if player_role.set_preferred_format(dsd_format, AudioCodec.DSD):
+                return
+            self.logger.warning(
+                "Player %s no longer takes native DSD at %s words/s",
+                self.display_name,
+                dsd_format.sample_rate,
+            )
+            self._session_dsd_format = None
+
         config_value = cast(
             "str",
             self.config.get_value(CONF_PREFERRED_SENDSPIN_FORMAT, SENDSPIN_FORMAT_AUTOMATIC),
@@ -2381,12 +2528,15 @@ class SendspinPlayer(SendspinBasePlayer):
             return
 
         parsed = option_value_to_format(config_value)
-        if parsed is None:
+        if parsed is None or parsed[0] == getattr(AudioCodec, "DSD", None):
             self.logger.warning(
                 "Invalid audio format config value '%s' for player %s",
                 config_value,
                 self.display_name,
             )
+            if self._role_streams_dsd():
+                # never leave the client in native DSD for PCM content
+                player_role.set_preferred_format(None)
             return
 
         codec, audio_format = parsed
@@ -2449,7 +2599,14 @@ class SendspinPlayer(SendspinBasePlayer):
 
         :param player_role: The player role of this client.
         """
-        formats = player_role.get_supported_formats() or []
+        # native DSD is no PCM codec: it is only used while a session streams DSD
+        formats = [
+            fmt
+            for fmt in player_role.get_supported_formats() or []
+            if fmt.codec != getattr(AudioCodec, "DSD", None)
+        ]
+        if not formats:
+            return []
         return [fmt for fmt in formats if fmt.codec == formats[0].codec]
 
     async def _apply_static_delay(self) -> None:

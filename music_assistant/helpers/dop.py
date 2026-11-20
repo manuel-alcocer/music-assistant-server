@@ -255,12 +255,39 @@ async def _get_dop_stream_fd(
         )
     if pcm_container_bit_depth(pcm_format.bit_depth) < 24:
         raise DoPError(f"DoP needs a 24-bit or wider PCM format, not {pcm_format.bit_depth}")
+    if marker_state is None:
+        marker_state = DopMarkerState()
+    async for block_bytes in iter_dsf_msb_first(fd, info, seek_position):
+        dsd = block_bytes
+        if dsd.shape[1] % 2:
+            dsd = np.concatenate(
+                [dsd, np.full((info.channels, 1), DSD_SILENCE_BYTE, dtype=np.uint8)], axis=1
+            )
+        words, marker_state.phase = pack_dop(dsd, marker_state.phase)
+        yield dop_words_to_pcm(words, pcm_format)
+
+
+async def iter_dsf_msb_first(
+    fd: int, info: DsfInfo, seek_position: float = 0
+) -> AsyncGenerator[np.ndarray]:
+    """
+    Read the DSD bits of an open DSF file, per channel and MSB-first.
+
+    DSF stores the channels in interleaved blocks of `block_size` bytes each and, for
+    `bits_per_sample` 1, the oldest bit of every byte in its least significant bit. This
+    yields uint8 arrays of shape (channels, bytes) with the oldest bit of every byte in its
+    most significant bit, without the padding of the last block.
+
+    :param fd: Descriptor of the DSF file, read with positional reads only.
+    :param info: The parsed header of the file.
+    :param seek_position: Start position in seconds (rounded down to a block).
+    """
+    import numpy as np  # noqa: PLC0415
+
     channels = info.channels
     block_size = info.block_size
     total_blocks = -(-info.bytes_per_channel // block_size)
     start_block = min(int(seek_position * info.dsd_rate / 8) // block_size, total_blocks)
-    if marker_state is None:
-        marker_state = DopMarkerState()
 
     def _read_blocks(first_block: int, count: int) -> bytes:
         return os.pread(
@@ -288,13 +315,8 @@ async def _get_dop_stream_fd(
             dsd = dsd[:, :valid]
         if info.lsb_first:
             dsd = _bit_reverse_table()[dsd]
-        if dsd.shape[1] % 2:
-            dsd = np.concatenate(
-                [dsd, np.full((channels, 1), DSD_SILENCE_BYTE, dtype=np.uint8)], axis=1
-            )
         if dsd.shape[1]:
-            words, marker_state.phase = pack_dop(dsd, marker_state.phase)
-            yield dop_words_to_pcm(words, pcm_format)
+            yield dsd
         block += whole_blocks
 
 

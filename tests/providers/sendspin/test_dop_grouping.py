@@ -1,4 +1,4 @@
-"""Tests for restarting a DoP stream as PCM when a Sendspin player gets grouped."""
+"""Tests for restarting a DSD (DoP or native) stream as PCM when a Sendspin player gets grouped."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ LEADER_ID = "leader"
 MEMBER_ID = "member"
 
 
-def _leader(*, streaming_dop: bool) -> tuple[SendspinPlayer, MagicMock]:
+def _leader(
+    *, streaming_dop: bool, native_dsd_word_rate: int | None = None
+) -> tuple[SendspinPlayer, MagicMock]:
     """Build an un-initialized SendspinPlayer leading a group, with its mocked mass."""
     player = SendspinPlayer.__new__(SendspinPlayer)
     player._player_id = LEADER_ID
@@ -21,8 +23,9 @@ def _leader(*, streaming_dop: bool) -> tuple[SendspinPlayer, MagicMock]:
     player._config = MagicMock(name="config")
     mass = MagicMock()
     mass.players.get_active_queue.return_value = MagicMock(queue_id="queue-1")
-    mass.streams.audio.is_streaming_dop.return_value = streaming_dop
+    mass.streams.audio.is_streaming_dsd.return_value = streaming_dop
     player.mass = mass
+    player.playback_session = MagicMock(native_dsd_word_rate=native_dsd_word_rate)
     return player, mass
 
 
@@ -39,7 +42,7 @@ def test_member_joining_a_dop_stream_restarts_it() -> None:
     with (
         patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock, return_value=None),
         patch.object(player, "update_state", MagicMock()),
-        patch.object(player, "_restart_dop_stream_for_group", MagicMock()) as restart,
+        patch.object(player, "_restart_dsd_stream_for_group", MagicMock()) as restart,
         patch.object(player, "_schedule_membership_sync", MagicMock()) as sync,
     ):
         player.group_event_cb(group, GroupMemberAddedEvent(client_id=MEMBER_ID))
@@ -85,7 +88,24 @@ async def test_restart_stops_before_attaching_the_member_and_resumes_in_place() 
         patch.object(player, "_sync_membership_from_group", _sync),
         patch.object(SendspinPlayer, "display_name", new_callable=PropertyMock, return_value="L"),
     ):
-        await player._restart_dop_stream_for_group(group, "queue-1")
+        await player._restart_dsd_stream_for_group(group, "queue-1")
 
     assert calls == ["stop", "attach", "seek"]
     mass.player_queues.seek.assert_awaited_once_with("queue-1", 42)
+
+
+def test_member_joining_a_native_dsd_session_restarts_it() -> None:
+    """A native DSD session restarts on a join even between two items (no item streaming)."""
+    player, mass = _leader(streaming_dop=False, native_dsd_word_rate=88200)
+    group = _group()
+    with (
+        patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock, return_value=None),
+        patch.object(player, "update_state", MagicMock()),
+        patch.object(player, "_restart_dsd_stream_for_group", MagicMock()) as restart,
+        patch.object(player, "_schedule_membership_sync", MagicMock()) as sync,
+    ):
+        player.group_event_cb(group, GroupMemberAddedEvent(client_id=MEMBER_ID))
+
+    restart.assert_called_once_with(group, "queue-1")
+    sync.assert_not_called()
+    mass.create_task.assert_called_once()

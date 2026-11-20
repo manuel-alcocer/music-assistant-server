@@ -1491,6 +1491,17 @@ class Player(ABC):
         """
         return False
 
+    def supports_native_dsd_output(self, word_rate: int) -> bool:
+        """
+        Return whether this player can be switched to native DSD at the given word rate.
+
+        Native DSD (DSD_U32_BE words, see helpers.dsd) is never PCM: only a player that
+        explicitly takes it, alone and untouched, may receive it. Others keep this default.
+
+        :param word_rate: The DSD rate / 32 (DSD64 = 88200).
+        """
+        return False
+
     @final
     def get_supported_sample_rates(self) -> list[tuple[int, int]]:
         """

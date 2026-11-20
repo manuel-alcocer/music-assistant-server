@@ -20,6 +20,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import CONF_OUTPUT_CHANNELS
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import iter_pcm_slices
+from music_assistant.helpers.dsd import DSD_WORD_BITS, dsd_idle_words, native_dsd_flow_format
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.player import PlayerMedia
@@ -86,6 +87,16 @@ _JOIN_PROMOTE_ARM_WINDOW_US = 2_000_000
 _JOIN_PROMOTE_TOLERANCE_US = 50_000
 # Abort join catchup if promotion hasn't completed within this.
 _JOIN_PROMOTION_TIMEOUT_S = 15.0
+# Native DSD travels on its own channel, which only a client switched to native DSD is
+# routed to (see _resolve_channel_for_player). Nothing else is ever pushed on it.
+_NATIVE_DSD_CHANNEL = UUID("5d5d0000-0000-4000-8000-000000000d5d")
+# A client that must not receive the session audio is routed here: no audio is ever pushed
+# on this channel, so the client gets nothing rather than audio in a format it does not
+# expect (DSD bits played as PCM, or PCM played as DSD, are full-scale noise).
+_SILENT_CHANNEL = UUID("5d5d0000-0000-4000-8000-0000000000ff")
+# DSD idle (0x69) appended when a native DSD session reaches its end, so the stream ends on
+# idle and the encoder's last, never sent, partial frame holds no music.
+_DSD_IDLE_TAIL_US = 100_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
@@ -322,6 +333,15 @@ class SendspinPlaybackSession:
         self._queue_session_id: str | None = None
         # stream details of the session's first item, which the session sample rate follows
         self._start_streamdetails: StreamDetails | None = None
+        # word rate of a session that streams native DSD (see helpers.dsd), else None
+        self._dsd_word_rate: int | None = None
+        # set once a native DSD session found the client no longer takes it
+        self._dsd_output_lost = False
+
+    @property
+    def native_dsd_word_rate(self) -> int | None:
+        """Return the word rate of the native DSD this session streams, None for PCM."""
+        return self._dsd_word_rate
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -727,14 +747,23 @@ class SendspinPlaybackSession:
             await self._follow_session_sample_rate(
                 [client.client_id for client in self.player.api.group.clients]
             )
+            self._dsd_output_lost = False
+            self._dsd_word_rate = await self._select_native_dsd_word_rate()
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
-            self.player.logger.debug(
-                "Sendspin session PCM format: %d Hz / F32",
-                self._pcm_format.sample_rate,
-            )
+            if self._dsd_word_rate is not None:
+                self.player.logger.info(
+                    "Sendspin session streams native DSD at %d words/s (DSD%d)",
+                    self._dsd_word_rate,
+                    self._dsd_word_rate * DSD_WORD_BITS // 44100,
+                )
+            else:
+                self.player.logger.debug(
+                    "Sendspin session PCM format: %d Hz / F32",
+                    self._pcm_format.sample_rate,
+                )
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -809,6 +838,15 @@ class SendspinPlaybackSession:
                                     pipeline.channel_id,
                                     result,
                                 )
+                if self._dsd_word_rate is not None:
+                    # end native DSD on idle, never on a cut-off word or on zeros
+                    tail = dsd_idle_words(self._dsd_word_rate * _DSD_IDLE_TAIL_US // 1_000_000)
+                    pending = _PendingChunk(
+                        pcm=tail, duration_us=self._duration_us(tail, self._pcm_format)
+                    )
+                    await pending_chunks.put(pending)
+                    pending_backlog.append(pending)
+                    pending_duration_us += pending.duration_us
                 completed = True
             finally:
                 if not completed:
@@ -819,7 +857,7 @@ class SendspinPlaybackSession:
                         await close_task
                         raise
 
-        async def _commit_pending_chunks() -> None:
+        async def _commit_pending_chunks() -> None:  # noqa: PLR0915
             nonlocal pending_duration_us, last_elapsed_update_s
             while True:
                 pending = await pending_chunks.get()
@@ -827,10 +865,21 @@ class SendspinPlaybackSession:
                     break
                 pending_backlog.popleft()
                 pending_duration_us = max(0, pending_duration_us - pending.duration_us)
-                await self._inject_ready_join_historical(push_stream, pending_backlog, pending.pcm)
-                push_stream.prepare_audio(
-                    pending.pcm, self._sendspin_pcm_format, channel_id=MAIN_CHANNEL
-                )
+                if self._dsd_word_rate is not None:
+                    if not self._native_dsd_output_ok():
+                        # the client left native DSD (e.g. it reconnected): it is routed to
+                        # no audio by now, and the session restarts in what it takes instead
+                        break
+                    push_stream.prepare_audio(
+                        pending.pcm, self._sendspin_pcm_format, channel_id=_NATIVE_DSD_CHANNEL
+                    )
+                else:
+                    await self._inject_ready_join_historical(
+                        push_stream, pending_backlog, pending.pcm
+                    )
+                    push_stream.prepare_audio(
+                        pending.pcm, self._sendspin_pcm_format, channel_id=MAIN_CHANNEL
+                    )
                 join_pending_ids, pipelines = await self._snapshot_active_pipelines()
                 transform_pipelines: list[_MemberPipeline] = []
                 for member_id, pipeline in pipelines:
@@ -1212,6 +1261,11 @@ class SendspinPlaybackSession:
 
     def _read_pipeline_config(self, player_id: str) -> _PipelineConfig:
         """Read MA config and determine if member needs a dedicated DSP channel."""
+        if self._dsd_word_rate is not None:
+            # native DSD is never filtered: DSP or channel mapping already ruled it out
+            return _PipelineConfig(
+                requires_transform=False, output_channels="stereo", filter_params=()
+            )
         dsp_config = self.player.mass.config.get_player_dsp_config(player_id)
         dsp_enabled = bool(dsp_config.enabled)
         raw_output_channels = self.player.mass.config.get_raw_player_config_value(
@@ -1272,9 +1326,83 @@ class SendspinPlaybackSession:
             if isinstance(player, SendspinPlayer):
                 await player.follow_session_sample_rate(self._start_streamdetails)
 
+    async def _select_native_dsd_word_rate(self) -> int | None:
+        """
+        Return the word rate when this session streams native DSD, else None.
+
+        The leader asked for native DSD while following the first item (see
+        `SendspinPlayer.follow_session_sample_rate`). It is only used when the client really
+        switched to it and plays alone; otherwise the client is returned to PCM.
+        """
+        dsd_format = getattr(self.player, "_session_dsd_format", None)
+        if not isinstance(dsd_format, SendspinAudioFormat):
+            return None
+        word_rate = dsd_format.sample_rate
+        if self._leader_alone() and self.player.native_dsd_ready(word_rate):
+            return word_rate
+        self.player.logger.warning(
+            "Not streaming native DSD to %s: the client did not switch to it",
+            self.player.display_name,
+        )
+        await self.player.end_native_dsd_session()
+        return None
+
+    def _leader_alone(self) -> bool:
+        """Return whether the leader is the only client of its Sendspin group."""
+        return [client.client_id for client in self.player.api.group.clients] == [
+            self.player.player_id
+        ]
+
+    def _native_dsd_output_ok(self) -> bool:
+        """
+        Return whether native DSD may still be sent to the leader, putting it back if needed.
+
+        A client that reconnects gets a new player role without the (never persisted) DSD
+        format, and any other format change ends it. Such a client is routed to no audio by
+        `_resolve_channel_for_player`; here it is switched back to native DSD when it still
+        takes it, else the session restarts so the queue resumes as DoP or PCM.
+        """
+        word_rate = self._dsd_word_rate
+        if word_rate is None or self._dsd_output_lost:
+            return False
+        if not self._leader_alone():
+            # a member joined: the shared stream may carry no DSD any more, and the
+            # player's group join handling restarts the session as PCM
+            self._dsd_output_lost = True
+            return False
+        if self.player.native_dsd_ready(word_rate):
+            return True
+        if self.player.reapply_native_dsd():
+            self.player.logger.info(
+                "Switched %s back to native DSD at %d words/s", self.player.display_name, word_rate
+            )
+            return True
+        self._dsd_output_lost = True
+        self.player.mass.create_task(
+            self.player.restart_native_dsd_session("client left native DSD"),
+            task_id=f"sendspin_native_dsd_restart_{self.player.player_id}",
+            abort_existing=True,
+        )
+        return False
+
+    def _client_streams_dsd(self, player_id: str) -> bool:
+        """Return whether a client's player role is set to native DSD right now."""
+        provider = cast("SendspinProvider", self.player.provider)
+        client = provider.server_api.get_client(player_id)
+        if client is None:
+            return False
+        return any(
+            bool(getattr(role, "streams_dsd", False)) for role in client.roles_by_family("player")
+        )
+
     def _select_session_pcm_formats(self) -> tuple[AudioFormat, SendspinAudioFormat]:
         """
         Pick the session PCM format (MA-side + wire) from the leader's preferred format.
+
+        A native DSD session instead carries the DSD_U32_BE words as 32-bit integer frames
+        at the word rate: exactly the leader's DSD format, so the push stream passes the
+        bytes through untouched (an integer source is never converted to the same integer
+        target; F32 could not even hold a 32-bit word).
 
         F32 is always used for DSP headroom. The sample rate follows the leader's
         preferred rate but is capped at 48 kHz when the leader's output codec is
@@ -1282,6 +1410,13 @@ class SendspinPlaybackSession:
         clients with a different preferred rate up/down-sample in their own DSP
         step on the receiving side.
         """
+        if (word_rate := self._dsd_word_rate) is not None:
+            return native_dsd_flow_format(word_rate), SendspinAudioFormat(
+                sample_rate=word_rate,
+                bit_depth=DSD_WORD_BITS,
+                channels=2,
+                sample_type="int",
+            )
         leader_output = self._get_member_output_format(self.player.player_id)
         sample_rate = int(leader_output.sample_rate) or _DEFAULT_PCM_FORMAT.sample_rate
         if leader_output.content_type in (ContentType.OPUS, ContentType.MP3, ContentType.AAC):
@@ -1457,6 +1592,11 @@ class SendspinPlaybackSession:
 
     async def _reset_session_state(self) -> None:
         """Drop all per-session playback state so the next session starts clean."""
+        self._dsd_word_rate = None
+        # the stream is down by now; never leave the client in native DSD (this also covers
+        # a setup that failed after the client was switched to it)
+        with suppress(Exception):
+            await self.player.end_native_dsd_session()
         async with self._state_lock:
             self._push_stream = None
             self._playback_running = False
@@ -1469,7 +1609,24 @@ class SendspinPlaybackSession:
             self._pipeline_config_cache.clear()
 
     def _resolve_channel_for_player(self, player_id: str) -> UUID:
-        """Channel resolver callback for per-player routing."""
+        """
+        Channel resolver callback for per-player routing.
+
+        aiosendspin resolves the channel again whenever a role's format changes and before
+        it hands audio to a role, so this is what keeps native DSD and PCM apart: native DSD
+        only reaches the leader while its role is set to native DSD, and a role set to native
+        DSD gets no PCM. Anyone else gets the silent channel, which never carries audio.
+        """
+        if (word_rate := self._dsd_word_rate) is not None:
+            if (
+                player_id == self.player.player_id
+                and not self._dsd_output_lost
+                and self.player.native_dsd_ready(word_rate)
+            ):
+                return _NATIVE_DSD_CHANNEL
+            return _SILENT_CHANNEL
+        if self._client_streams_dsd(player_id):
+            return _SILENT_CHANNEL
         pipeline = self._member_pipelines.get(player_id)
         if pipeline is not None:
             return pipeline.channel_id

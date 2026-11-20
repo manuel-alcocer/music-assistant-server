@@ -37,6 +37,8 @@ def _make_player(*, supported: list[tuple[int, int]] = DOP_RATES, members: int =
     player.player_id = "player"
     player.group_members = [f"member-{index}" for index in range(members)]
     player.get_supported_sample_rates = MagicMock(return_value=supported)
+    # these players have no native DSD: the legacy DoP switch falls back to DoP for them
+    player.supports_native_dsd_output = MagicMock(return_value=False)
     player.config.get_value = MagicMock(
         side_effect=lambda key, default=None: (
             FLOW_MODE_SAMPLE_RATE_SMART if key == CONF_FLOW_MODE_SAMPLE_RATE else default
@@ -290,7 +292,7 @@ def test_dop_item_on_active_dop_protocol_player_skips_buffer() -> None:
         queue_player=_universal_player(output=sendspin, linked_ids=("sendspin",)),
         protocol_players={"sendspin": sendspin},
     )
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item()) is True
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item()) is True
 
 
 def test_dop_item_before_protocol_selection_uses_linked_players() -> None:
@@ -301,7 +303,7 @@ def test_dop_item_before_protocol_selection_uses_linked_players() -> None:
         queue_player=_universal_player(linked_ids=("airplay", "sendspin")),
         protocol_players={"sendspin": sendspin, "airplay": _protocol_player("airplay")},
     )
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item()) is True
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item()) is True
 
 
 def test_active_non_dop_protocol_keeps_buffer() -> None:
@@ -312,7 +314,7 @@ def test_active_non_dop_protocol_keeps_buffer() -> None:
         queue_player=_universal_player(output=airplay, linked_ids=("sendspin", "airplay")),
         protocol_players={"sendspin": _protocol_player("sendspin"), "airplay": airplay},
     )
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item()) is False
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item()) is False
 
 
 def test_unsupported_dop_rate_keeps_buffer() -> None:
@@ -323,7 +325,7 @@ def test_unsupported_dop_rate_keeps_buffer() -> None:
         queue_player=_universal_player(output=sendspin),
         protocol_players={"sendspin": sendspin},
     )
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item(_dsd_streamdetails(705600))) is False
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item(_dsd_streamdetails(705600))) is False
 
 
 def test_grouped_queue_player_keeps_buffer() -> None:
@@ -331,7 +333,7 @@ def test_grouped_queue_player_keeps_buffer() -> None:
     queue_player = _universal_player()
     queue_player.group_members = ["queue", "other"]
     audio = _queue_item_audio(dop_player_ids={"queue"}, queue_player=queue_player)
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item()) is False
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item()) is False
 
 
 def test_pcm_item_keeps_buffer() -> None:
@@ -341,7 +343,7 @@ def test_pcm_item_keeps_buffer() -> None:
         content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
     )
     audio = _queue_item_audio(dop_player_ids={"queue"}, queue_player=_universal_player())
-    assert audio.queue_item_plays_as_dop(_dsd_queue_item(streamdetails)) is False
+    assert audio.queue_item_plays_as_dsd(_dsd_queue_item(streamdetails)) is False
 
 
 def test_unresolved_item_keeps_buffer() -> None:
@@ -349,7 +351,7 @@ def test_unresolved_item_keeps_buffer() -> None:
     item = _dsd_queue_item()
     item.streamdetails = None
     audio = _queue_item_audio(dop_player_ids={"queue"}, queue_player=_universal_player())
-    assert audio.queue_item_plays_as_dop(item) is False
+    assert audio.queue_item_plays_as_dsd(item) is False
 
 
 @pytest.mark.asyncio
@@ -369,7 +371,7 @@ async def test_dop_stream_releases_a_warmed_buffer() -> None:
             yield chunk
 
     with patch("music_assistant.controllers.streams.audio.get_dop_stream", _no_audio):
-        async for _ in audio._get_dop_queue_item_stream(item, _pcm_format(176400), 0, True):
+        async for _ in audio._get_dsd_queue_item_stream(item, _pcm_format(176400), 0, True):
             pass
 
     warmed.clear.assert_awaited_once()
@@ -386,12 +388,12 @@ async def test_dop_stream_is_tracked_while_it_runs() -> None:
     streaming: list[bool] = []
 
     async def _capture(*_args: object, **_kwargs: object) -> AsyncGenerator[bytes]:
-        streaming.append(audio.is_streaming_dop(item.queue_id))
+        streaming.append(audio.is_streaming_dsd(item.queue_id))
         yield b"\x00" * 8
 
     with patch("music_assistant.controllers.streams.audio.get_dop_stream", _capture):
-        async for _ in audio._get_dop_queue_item_stream(item, _pcm_format(176400), 0, True):
+        async for _ in audio._get_dsd_queue_item_stream(item, _pcm_format(176400), 0, True):
             pass
 
     assert streaming == [True]
-    assert not audio.is_streaming_dop(item.queue_id)
+    assert not audio.is_streaming_dsd(item.queue_id)

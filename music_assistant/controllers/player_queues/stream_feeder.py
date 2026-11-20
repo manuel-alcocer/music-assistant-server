@@ -95,10 +95,10 @@ class StreamFeederMixin(_PlayerQueuesBase):
                         holder.name,
                     )
                     return
-                if self.mass.streams.audio.queue_item_plays_as_dop(prepared_item):
+                if self.mass.streams.audio.queue_item_plays_as_dsd(prepared_item):
                     # streamed straight from its file, a buffer would never be read
                     self.logger.debug(
-                        "Not preparing an audio buffer for %s: it streams as DoP",
+                        "Not preparing an audio buffer for %s: it streams as DSD",
                         prepared_item.name,
                     )
                     return
