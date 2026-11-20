@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Music Assistant 2.10.9 + DSD over PCM (DoP) for Sendspin players.
+# Music Assistant 2.10.9 + DSD over PCM (DoP) for Sendspin players
+# + Crystalizer DSP filter.
 # Overlays only the patched (pure Python) modules on the official image, so the
 # result is valid for every architecture the upstream image is built for.
 ARG BASE_IMAGE=ghcr.io/music-assistant/server:2.10.9
@@ -15,13 +16,25 @@ COPY music_assistant/controllers/player_queues/stream_feeder.py ${MA_PKG}/contro
 COPY music_assistant/providers/sendspin/player.py ${MA_PKG}/providers/sendspin/player.py
 COPY music_assistant/providers/sendspin/strings.json ${MA_PKG}/providers/sendspin/strings.json
 COPY music_assistant/translations/en.json ${MA_PKG}/translations/en.json
+COPY music_assistant/helpers/dsp.py ${MA_PKG}/helpers/dsp.py
+
+# Crystalizer DSP filter: patched models package + frontend built from
+# ~/git/music-assistant-frontend, branch feat/dsp-crystalizer (off 2.17.297.post1).
+# Pass its build output with
+#   --build-context frontend=<frontend repo>/music_assistant_frontend
+ARG SITE_PACKAGES=/app/venv/lib/python3.14/site-packages
+COPY overlay/music_assistant_models/dsp.py ${SITE_PACKAGES}/music_assistant_models/dsp.py
+RUN rm -rf ${SITE_PACKAGES}/music_assistant_frontend
+COPY --from=frontend . ${SITE_PACKAGES}/music_assistant_frontend
 
 RUN /app/venv/bin/python -m compileall -q \
         ${MA_PKG}/constants.py ${MA_PKG}/helpers/dop.py ${MA_PKG}/models/player.py \
         ${MA_PKG}/controllers/streams/audio.py ${MA_PKG}/providers/sendspin/player.py \
         ${MA_PKG}/controllers/player_queues/queue_loader.py \
         ${MA_PKG}/controllers/player_queues/stream_feeder.py \
+        ${MA_PKG}/helpers/dsp.py ${SITE_PACKAGES}/music_assistant_models/dsp.py \
+    && /app/venv/bin/python -c "import music_assistant_frontend, music_assistant.helpers.dsp; from music_assistant_models.dsp import CrystalizerFilter" \
     && /app/venv/bin/python -c "import music_assistant.helpers.dop, music_assistant.models.player, music_assistant.controllers.streams.audio, music_assistant.controllers.player_queues.queue_loader, music_assistant.controllers.player_queues.stream_feeder, music_assistant.providers.sendspin.player"
 
 LABEL org.opencontainers.image.source="https://github.com/manuel-alcocer/music-assistant-server" \
-      org.opencontainers.image.description="Music Assistant 2.10.9 with DSD over PCM (DoP) for Sendspin players"
+      org.opencontainers.image.description="Music Assistant 2.10.9 with DSD over PCM (DoP) for Sendspin players and a Crystalizer DSP filter"

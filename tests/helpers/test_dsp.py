@@ -8,6 +8,7 @@ from music_assistant_models.dsp import (
     CompressorFilter,
     ConvolutionFilter,
     CrossfeedFilter,
+    CrystalizerFilter,
     GainFilter,
     HighLowPassFilter,
     HighLowPassMode,
@@ -160,6 +161,56 @@ def test_crossfeed_filter_mono_is_skipped() -> None:
     dsp_filter = CrossfeedFilter(enabled=True, strength=0.2, soundstage=0.5)
     mono_format = AudioFormat(sample_rate=48000, channels=1)
     assert filter_to_ffmpeg_params(dsp_filter, mono_format, ir_dir=IR_DIR) == []
+
+
+def test_crystalizer_filter_uses_ffmpeg_crystalizer_up_to_48k() -> None:
+    """Test that the Crystalizer maps to FFmpeg's port of Audacious' plugin."""
+    dsp_filter = CrystalizerFilter(enabled=True, intensity=2.0)
+    for sample_rate in (44100, 48000):
+        audio_format = AudioFormat(sample_rate=sample_rate)
+        assert filter_to_ffmpeg_params(dsp_filter, audio_format, ir_dir=IR_DIR) == [
+            "crystalizer=i=2.0:c=0"
+        ]
+
+
+def test_crystalizer_filter_rescaled_and_band_limited_at_high_rates() -> None:
+    """Test that a hi-res Crystalizer becomes a first-difference biquad plus a low-pass."""
+    dsp_filter = CrystalizerFilter(enabled=True, intensity=1.0)
+    audio_format = AudioFormat(sample_rate=192000)
+    params = filter_to_ffmpeg_params(dsp_filter, audio_format, ir_dir=IR_DIR)
+    assert len(params) == 2
+    biquad = dict(item.split("=") for item in str(params[0]).removeprefix("biquad=").split(":"))
+    # a unity-gain-at-DC first difference: b0 + b1 == 1, no feedback
+    assert math.isclose(float(biquad["b0"]) + float(biquad["b1"]), 1.0, abs_tol=1e-5)
+    assert float(biquad["b1"]) < -1.0
+    assert biquad["a1"] == biquad["a2"] == biquad["b2"] == "0"
+    assert params[1] == "lowpass=f=22050:p=2"
+
+
+def test_crystalizer_filter_same_lift_at_10k_at_any_rate() -> None:
+    """Test that the rescaled chain lifts 10 kHz exactly like the 44.1 kHz Crystalizer."""
+
+    def fir_gain(k: float, frequency: float, sample_rate: int) -> float:
+        w = 2 * math.pi * frequency / sample_rate
+        return math.hypot(1 + k * (1 - math.cos(w)), k * math.sin(w))
+
+    for intensity in (1.0, 2.0, 4.0):
+        reference = fir_gain(intensity, 10000, 44100)
+        for sample_rate in (96000, 192000, 705600):
+            params = filter_to_ffmpeg_params(
+                CrystalizerFilter(enabled=True, intensity=intensity),
+                AudioFormat(sample_rate=sample_rate),
+                ir_dir=IR_DIR,
+            )
+            k = -float(str(params[0]).split("b1=")[1].split(":")[0])
+            lowpass = 1 / math.sqrt(1 + (10000 / 22050) ** 4)
+            assert math.isclose(fir_gain(k, 10000, sample_rate) * lowpass, reference, rel_tol=1e-4)
+
+
+def test_crystalizer_filter_zero_is_passthrough() -> None:
+    """Test that a zero intensity Crystalizer emits no filter."""
+    dsp_filter = CrystalizerFilter(enabled=True, intensity=0.0)
+    assert filter_to_ffmpeg_params(dsp_filter, INPUT_FORMAT, ir_dir=IR_DIR) == []
 
 
 def test_tone_control_filter() -> None:

@@ -11,6 +11,7 @@ from music_assistant_models.dsp import (
     CompressorFilter,
     ConvolutionFilter,
     CrossfeedFilter,
+    CrystalizerFilter,
     DSPFilter,
     GainFilter,
     HighLowPassFilter,
@@ -261,6 +262,9 @@ def filter_to_ffmpeg_params(
                 f"crossfeed=strength={dsp_filter.strength}:range={dsp_filter.soundstage}:level_in=1"
             )
 
+    if isinstance(dsp_filter, CrystalizerFilter) and dsp_filter.intensity > 0:
+        filter_params.extend(_crystalizer_params(dsp_filter.intensity, input_format.sample_rate))
+
     # the id rule also rejects the empty "no impulse response selected" value
     if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
         # afir takes the impulse response as its second input; irnorm holds it at
@@ -274,6 +278,55 @@ def filter_to_ffmpeg_params(
             filter_params.append(f"volume={dsp_filter.gain}dB")
 
     return filter_params
+
+
+# Sample rate the Crystalizer intensity is defined at (Audacious' usual rate)
+CRYSTALIZER_REFERENCE_RATE = 44100
+# Above this rate the Crystalizer is rescaled and band limited
+CRYSTALIZER_MAX_PLAIN_RATE = 48000
+# Frequency at which a rescaled Crystalizer matches the reference lift exactly
+CRYSTALIZER_MATCH_FREQUENCY = 10000.0
+# Cutoff of the low-pass that bounds a rescaled Crystalizer (reference Nyquist)
+CRYSTALIZER_LOWPASS_FREQUENCY = CRYSTALIZER_REFERENCE_RATE // 2
+
+
+def _crystalizer_params(intensity: float, sample_rate: int) -> list[str]:
+    """
+    Build the FFmpeg chain for an Audacious-style Crystalizer.
+
+    The Crystalizer adds the first difference of the signal back on top of it:
+    y[n] = x[n] + k * (x[n] - x[n-1]). That lift depends on the sample spacing,
+    so the same intensity sounds much weaker at 192 kHz than at 44.1 kHz.
+
+    :param intensity: Effect intensity as defined at 44.1 kHz.
+    :param sample_rate: Sample rate of the stream the filter runs on.
+    """
+    if sample_rate <= CRYSTALIZER_MAX_PLAIN_RATE:
+        # FFmpeg's crystalizer is a port of the Audacious plugin. c=0 disables
+        # its hard clipping; the float pipeline keeps the headroom for later stages
+        return [f"crystalizer=i={intensity}:c=0"]
+    # At higher rates the same FIR gets a coefficient k chosen so the chain
+    # (FIR + low-pass) lifts the match frequency exactly as much as the reference
+    # Crystalizer does at 44.1 kHz. k can exceed what the crystalizer filter accepts,
+    # so the FIR is written as a biquad. Its lift keeps rising up to Nyquist, which
+    # would amplify ultrasonic noise (DSD noise shaping above all), so a
+    # Butterworth low-pass at the reference Nyquist bounds it
+    w_ref = 2 * math.pi * CRYSTALIZER_MATCH_FREQUENCY / CRYSTALIZER_REFERENCE_RATE
+    target = _first_difference_gain(intensity, w_ref)
+    # undo the low-pass attenuation at the match frequency
+    target *= math.sqrt(1 + (CRYSTALIZER_MATCH_FREQUENCY / CRYSTALIZER_LOWPASS_FREQUENCY) ** 4)
+    # |1 + k(1 - e^-jw)|^2 = T^2  <=>  a k^2 + a k + (1 - T^2) = 0, with a = 2(1 - cos w)
+    a = 2 * (1 - math.cos(2 * math.pi * CRYSTALIZER_MATCH_FREQUENCY / sample_rate))
+    k = (-a + math.sqrt(a * a - 4 * a * (1 - target * target))) / (2 * a)
+    return [
+        f"biquad=b0={1 + k:.6f}:b1={-k:.6f}:b2=0:a0=1:a1=0:a2=0",
+        f"lowpass=f={CRYSTALIZER_LOWPASS_FREQUENCY}:p=2",
+    ]
+
+
+def _first_difference_gain(k: float, w: float) -> float:
+    """Return the linear gain of y[n] = x[n] + k * (x[n] - x[n-1]) at angular frequency w."""
+    return math.hypot(1 + k * (1 - math.cos(w)), k * math.sin(w))
 
 
 def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: str = "") -> str:
