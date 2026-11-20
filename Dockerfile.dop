@@ -1,18 +1,39 @@
 # syntax=docker/dockerfile:1
-# Music Assistant 2.10.9 + DSD over PCM (DoP) for Sendspin players
-# + Crystalizer DSP filter.
+# Music Assistant 2.10.9 + DSD for Sendspin players (native DSD, falling back to DSD over
+# PCM / DoP) + Crystalizer DSP filter.
 # Overlays only the patched (pure Python) modules on the official image, so the
 # result is valid for every architecture the upstream image is built for.
+#
+# Build (from this repo), with the two extra build contexts:
+#   docker buildx build -f Dockerfile.dop --platform linux/amd64,linux/arm64 \
+#     --build-context frontend=$HOME/git/music-assistant-frontend/music_assistant_frontend \
+#     --build-context aiosendspin=$HOME/git/aiosendspin \
+#     -t registry.k.alcocer.net/music-assistant-server:2.10.9-dsd1 --push .
 ARG BASE_IMAGE=ghcr.io/music-assistant/server:2.10.9
 FROM ${BASE_IMAGE}
 
-ARG MA_PKG=/app/venv/lib/python3.14/site-packages/music_assistant
+ARG SITE_PACKAGES=/app/venv/lib/python3.14/site-packages
+ARG MA_PKG=${SITE_PACKAGES}/music_assistant
+
+# aiosendspin with the native "dsd" codec: ~/git/aiosendspin, branch feat/native-dsd
+# (10.2.2 + native DSD, versioned 10.2.2+dsd1, which the Sendspin manifest pins so Music
+# Assistant does not reinstall the upstream release at start-up). Only the package sources
+# are taken from the context; its dependencies are unchanged since 10.2.1.
+COPY --from=aiosendspin pyproject.toml README.md LICENSE /tmp/aiosendspin/
+COPY --from=aiosendspin aiosendspin /tmp/aiosendspin/aiosendspin
+RUN uv pip install --python /app/venv/bin/python --no-cache --no-deps /tmp/aiosendspin \
+    && rm -rf /tmp/aiosendspin \
+    && /app/venv/bin/python -c "from importlib.metadata import version; from aiosendspin.models.types import AudioCodec; from aiosendspin.server.roles.player.audio_transformers import DsdPassthrough; assert version('aiosendspin') == '10.2.2+dsd1', version('aiosendspin'); print(AudioCodec.DSD)"
+
 COPY music_assistant/constants.py ${MA_PKG}/constants.py
 COPY music_assistant/helpers/dop.py ${MA_PKG}/helpers/dop.py
+COPY music_assistant/helpers/dsd.py ${MA_PKG}/helpers/dsd.py
 COPY music_assistant/models/player.py ${MA_PKG}/models/player.py
 COPY music_assistant/controllers/streams/audio.py ${MA_PKG}/controllers/streams/audio.py
 COPY music_assistant/controllers/player_queues/queue_loader.py ${MA_PKG}/controllers/player_queues/queue_loader.py
 COPY music_assistant/controllers/player_queues/stream_feeder.py ${MA_PKG}/controllers/player_queues/stream_feeder.py
+COPY music_assistant/providers/sendspin/manifest.json ${MA_PKG}/providers/sendspin/manifest.json
+COPY music_assistant/providers/sendspin/playback.py ${MA_PKG}/providers/sendspin/playback.py
 COPY music_assistant/providers/sendspin/player.py ${MA_PKG}/providers/sendspin/player.py
 COPY music_assistant/providers/sendspin/strings.json ${MA_PKG}/providers/sendspin/strings.json
 COPY music_assistant/translations/en.json ${MA_PKG}/translations/en.json
@@ -22,19 +43,20 @@ COPY music_assistant/helpers/dsp.py ${MA_PKG}/helpers/dsp.py
 # ~/git/music-assistant-frontend, branch feat/dsp-crystalizer (off 2.17.297.post1).
 # Pass its build output with
 #   --build-context frontend=<frontend repo>/music_assistant_frontend
-ARG SITE_PACKAGES=/app/venv/lib/python3.14/site-packages
 COPY overlay/music_assistant_models/dsp.py ${SITE_PACKAGES}/music_assistant_models/dsp.py
 RUN rm -rf ${SITE_PACKAGES}/music_assistant_frontend
 COPY --from=frontend . ${SITE_PACKAGES}/music_assistant_frontend
 
 RUN /app/venv/bin/python -m compileall -q \
-        ${MA_PKG}/constants.py ${MA_PKG}/helpers/dop.py ${MA_PKG}/models/player.py \
+        ${MA_PKG}/constants.py ${MA_PKG}/helpers/dop.py ${MA_PKG}/helpers/dsd.py \
+        ${MA_PKG}/models/player.py \
         ${MA_PKG}/controllers/streams/audio.py ${MA_PKG}/providers/sendspin/player.py \
+        ${MA_PKG}/providers/sendspin/playback.py \
         ${MA_PKG}/controllers/player_queues/queue_loader.py \
         ${MA_PKG}/controllers/player_queues/stream_feeder.py \
         ${MA_PKG}/helpers/dsp.py ${SITE_PACKAGES}/music_assistant_models/dsp.py \
     && /app/venv/bin/python -c "import music_assistant_frontend, music_assistant.helpers.dsp; from music_assistant_models.dsp import CrystalizerFilter" \
-    && /app/venv/bin/python -c "import music_assistant.helpers.dop, music_assistant.models.player, music_assistant.controllers.streams.audio, music_assistant.controllers.player_queues.queue_loader, music_assistant.controllers.player_queues.stream_feeder, music_assistant.providers.sendspin.player"
+    && /app/venv/bin/python -c "import music_assistant.helpers.dop, music_assistant.helpers.dsd, music_assistant.models.player, music_assistant.controllers.streams.audio, music_assistant.controllers.player_queues.queue_loader, music_assistant.controllers.player_queues.stream_feeder, music_assistant.providers.sendspin.player, music_assistant.providers.sendspin.playback"
 
 LABEL org.opencontainers.image.source="https://github.com/manuel-alcocer/music-assistant-server" \
-      org.opencontainers.image.description="Music Assistant 2.10.9 with DSD over PCM (DoP) for Sendspin players and a Crystalizer DSP filter"
+      org.opencontainers.image.description="Music Assistant 2.10.9 with native DSD and DSD over PCM (DoP) for Sendspin players and a Crystalizer DSP filter"
