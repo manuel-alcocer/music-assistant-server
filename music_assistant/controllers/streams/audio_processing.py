@@ -21,6 +21,7 @@ from music_assistant_models.dsp import DSPState
 from music_assistant_models.enums import ContentType, CrossfadeMode, VolumeNormalizationMode
 
 from music_assistant.helpers.audio import get_bit_rate
+from music_assistant.helpers.dsd import is_native_dsd_format
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
@@ -38,6 +39,18 @@ _QUALITY_RANK = {
     AudioQuality.LOSSLESS: 3,
     AudioQuality.HI_RES: 4,
 }
+
+# DSD is 1-bit audio at 2.8224 MHz or more: hi-res whatever its probed sample rate or
+# bit depth (or those of the PCM frames that carry it, see helpers.dsd)
+_DSD_CONTENT_TYPES = frozenset(
+    {
+        ContentType.DSF,
+        ContentType.DSD_LSBF,
+        ContentType.DSD_MSBF,
+        ContentType.DSD_LSBF_PLANAR,
+        ContentType.DSD_MSBF_PLANAR,
+    }
+)
 
 
 @dataclass(slots=True)
@@ -58,6 +71,8 @@ class _AudioProcessingItem:
     queue_processing: AudioQueueProcessing | None = None
     input_format: AudioFormat | None = None
     alters_audio: bool = False
+    # set while the item streams its DSD bits untouched, see update_item_dsd
+    dsd_format: AudioFormat | None = None
 
 
 @dataclass(slots=True)
@@ -144,9 +159,13 @@ class AudioProcessingManager:
         if self._is_played_item(queue_id, queue_item_id):
             return
         item = session.items.setdefault(queue_item_id, _AudioProcessingItem())
+        if item.dsd_format is None and is_native_dsd_format(queue_processing.pcm_format):
+            # a native DSD flow carries nothing but DSD words, so the item is DSD already
+            item.dsd_format = deepcopy(queue_processing.pcm_format)
         previous = item.queue_processing
         item.queue_processing = AudioQueueProcessing(
-            pcm_format=deepcopy(queue_processing.pcm_format),
+            # a DSD item keeps describing the DSD it carries, not the flow's PCM container
+            pcm_format=deepcopy(item.dsd_format or queue_processing.pcm_format),
             normalization=deepcopy(
                 previous.normalization if previous else queue_processing.normalization
             ),
@@ -154,7 +173,8 @@ class AudioProcessingManager:
             crossfade_mode=queue_processing.crossfade_mode,
             overlay_active=queue_processing.overlay_active,
         )
-        item.alters_audio = alters_audio
+        # a fade-in never touches DSD, which bypasses all fades
+        item.alters_audio = alters_audio and item.dsd_format is None
         self._publish_item(queue_id, queue_item_id, session)
 
     def update_item_runtime(
@@ -190,6 +210,8 @@ class AudioProcessingManager:
         item = session.items.setdefault(queue_item_id, _AudioProcessingItem())
         previous = item.queue_processing or AudioQueueProcessing()
         item.input_format = deepcopy(input_format)
+        # the item is decoded now, even if it streamed as DSD before
+        item.dsd_format = None
         item.queue_processing = AudioQueueProcessing(
             pcm_format=deepcopy(pcm_format),
             normalization=deepcopy(normalization),
@@ -198,6 +220,38 @@ class AudioProcessingManager:
             overlay_active=previous.overlay_active,
         )
         item.alters_audio = item.alters_audio or alters_audio
+        self._publish_item(queue_id, queue_item_id, session)
+
+    def update_item_dsd(
+        self,
+        queue_id: str,
+        session_id: str,
+        queue_item_id: str,
+        dsd_format: AudioFormat,
+    ) -> None:
+        """
+        Store a queue item that streams its DSD bits untouched, as native DSD or DoP.
+
+        Such an item is read straight from its file, so no decoding, normalization,
+        playback speed, fade or crossfade ever touches it.
+
+        :param queue_id: Queue identifier.
+        :param session_id: Internal queue playback session identifier.
+        :param queue_item_id: Queue item identifier.
+        :param dsd_format: Format carrying the DSD bits: the native DSD flow format at the
+            word rate, or the DoP details format at the DoP rate (see helpers.dsd).
+        """
+        session = self._get_session(queue_id, session_id)
+        if session is None:
+            return
+        self._prune_played_items(queue_id, session)
+        if self._is_played_item(queue_id, queue_item_id):
+            return
+        item = session.items.setdefault(queue_item_id, _AudioProcessingItem())
+        item.dsd_format = deepcopy(dsd_format)
+        item.input_format = deepcopy(dsd_format)
+        item.queue_processing = AudioQueueProcessing(pcm_format=deepcopy(dsd_format))
+        item.alters_audio = False
         self._publish_item(queue_id, queue_item_id, session)
 
     def update_source_context(
@@ -652,6 +706,8 @@ def get_audio_quality(audio_format: AudioFormat | None) -> AudioQuality:
     )
     if content_type == ContentType.UNKNOWN:
         return AudioQuality.UNKNOWN
+    if content_type in _DSD_CONTENT_TYPES:
+        return AudioQuality.HI_RES
     if content_type.is_lossless():
         if audio_format.bit_depth > 16 or audio_format.sample_rate > 48000:
             return AudioQuality.HI_RES
@@ -819,6 +875,8 @@ def _is_bit_perfect(
     output_format = output.details.output_format
     if output_format is None or queue_processing is None or queue_processing.pcm_format is None:
         return None
+    if item.dsd_format is not None:
+        return _is_dsd_bit_perfect(item.dsd_format, output)
     if item.alters_audio:
         return False
     if get_audio_quality(output_format) not in (AudioQuality.LOSSLESS, AudioQuality.HI_RES):
@@ -858,11 +916,56 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
+    return not (_dsp_alters_audio(details) or details.source_channel is not None)
+
+
+def _is_dsd_bit_perfect(dsd_format: AudioFormat, output: _AudioOutputEntry) -> bool:
+    """
+    Return whether an output hands the DSD bits of an item to the player untouched.
+
+    A sample rate comparison with the source means nothing here: the library stores a
+    DSF at DSD rate / 8, native DSD travels at DSD rate / 32 and DoP at DSD rate / 16.
+    What counts is that every stage keeps the frames that carry the DSD bits as they are.
+
+    :param dsd_format: Format the item's DSD bits travel in, see update_item_dsd.
+    :param output: Prepared output of the player.
+    """
+    details = output.details
+    output_format = details.output_format
+    assert output_format is not None
+    if _dsp_alters_audio(details) or details.source_channel is not None:
+        return False
+    carriers = (output.input_format, output.handoff_format or output.input_format)
+    if any(
+        carrier.sample_rate != dsd_format.sample_rate or carrier.channels != dsd_format.channels
+        for carrier in (*carriers, output_format)
+    ):
+        return False
+    if is_native_dsd_format(dsd_format):
+        # the player must receive the DSD words themselves
+        output_codec = (
+            output_format.codec_type
+            if output_format.codec_type != ContentType.UNKNOWN
+            else output_format.content_type
+        )
+        return output_codec in _DSD_CONTENT_TYPES and all(
+            is_native_dsd_format(carrier) for carrier in carriers
+        )
+    # DoP: the 24-bit words must survive every stage, which takes lossless PCM frames of
+    # 24 bits or more (F32 holds every 24-bit word exactly)
+    return output_format.content_type.is_lossless() and all(
+        audio_format.bit_depth >= dsd_format.bit_depth
+        and audio_format.content_type not in _DSD_CONTENT_TYPES
+        for audio_format in (*carriers, output_format)
+    )
+
+
+def _dsp_alters_audio(details: AudioOutputDetails) -> bool:
+    """Return whether an output's DSP changes the samples."""
     # an enabled DSP with no effective filters and no gain leaves samples untouched
-    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
+    return details.dsp.state == DSPState.ENABLED and (
         bool(details.dsp.filters) or details.dsp.input_gain != 0 or details.dsp.output_gain != 0
     )
-    return not (dsp_alters_audio or details.source_channel is not None)
 
 
 def _output_details_equal_ignoring_players(

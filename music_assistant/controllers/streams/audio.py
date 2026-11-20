@@ -148,6 +148,7 @@ from music_assistant.helpers.dop import (
 )
 from music_assistant.helpers.dsd import (
     DsdOutputMode,
+    dop_details_format,
     get_dsd_output_mode,
     get_native_dsd_stream,
     get_native_dsd_word_rate,
@@ -1582,7 +1583,12 @@ class StreamsAudio:
                 return
             streamdetails.stream_error = False
             async for chunk in self._get_dsd_queue_item_stream(
-                queue_item, pcm_format, seek_position, raise_on_error, DsdOutputMode.NATIVE
+                queue_item,
+                pcm_format,
+                seek_position,
+                raise_on_error,
+                DsdOutputMode.NATIVE,
+                session_id=session_id,
             ):
                 yield chunk
             return
@@ -1613,6 +1619,7 @@ class StreamsAudio:
                 raise_on_error,
                 DsdOutputMode.DOP,
                 dop_marker_state,
+                session_id=session_id,
             ):
                 yield chunk
             return
@@ -5414,6 +5421,7 @@ class StreamsAudio:
         raise_on_error: bool,
         mode: DsdOutputMode = DsdOutputMode.DOP,
         marker_state: DopMarkerState | None = None,
+        session_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Stream a DSD queue item as untouched DoP or native DSD.
@@ -5428,6 +5436,7 @@ class StreamsAudio:
         :param raise_on_error: Raise on stream errors instead of logging them.
         :param mode: DoP or native DSD.
         :param marker_state: DoP marker phase shared with the gapless tracks around it.
+        :param session_id: Queue session that owns processing-detail updates.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -5444,6 +5453,18 @@ class StreamsAudio:
             label,
             pcm_format.sample_rate,
         )
+        if (
+            streamdetails.queue_id
+            and (queue_data := self.mass.player_queues.queue_data_or_none(streamdetails.queue_id))
+            and (processing_session_id := session_id or queue_data.session_id)
+        ):
+            # the DSD bits bypass everything the decoded path reports, so describe them instead
+            self.mass.streams.audio_processing.update_item_dsd(
+                queue_id=streamdetails.queue_id,
+                session_id=processing_session_id,
+                queue_item_id=queue_item.queue_item_id,
+                dsd_format=pcm_format if native else dop_details_format(pcm_format.sample_rate),
+            )
         if (unused_buffer := streamdetails.buffer) is not None:
             # DSD output never reads decoded PCM: release any buffer warmed for this item
             # before DSD output was decided, instead of holding it until its inactivity timeout

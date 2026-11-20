@@ -278,6 +278,13 @@ async def test_native_item_stream_reads_the_file_and_tracks_it(tmp_path: Path) -
     # a warmed decoded-PCM buffer is released, never read
     buffer.clear.assert_awaited_once()
     assert item.streamdetails.buffer is None
+    # the processing details describe the DSD words, in the queue's current session
+    audio.mass.streams.audio_processing.update_item_dsd.assert_called_once_with(
+        queue_id=item.streamdetails.queue_id,
+        session_id=audio.mass.player_queues.queue_data_or_none.return_value.session_id,
+        queue_item_id="item-2",
+        dsd_format=native_dsd_flow_format(88200),
+    )
 
 
 def test_native_item_skips_the_audio_buffer_without_dop_rate() -> None:

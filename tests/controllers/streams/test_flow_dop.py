@@ -16,6 +16,7 @@ from music_assistant.constants import (
     FLOW_MODE_SAMPLE_RATE_SMART,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.helpers.dsd import dop_details_format
 
 DOP_RATES = [(44100, 24), (48000, 24), (96000, 24), (176400, 24), (192000, 24), (352800, 24)]
 
@@ -397,3 +398,32 @@ async def test_dop_stream_is_tracked_while_it_runs() -> None:
 
     assert streaming == [True]
     assert not audio.is_streaming_dsd(item.queue_id)
+
+
+@pytest.mark.asyncio
+async def test_dop_stream_reports_its_processing_details() -> None:
+    """A DoP item describes itself as 24-bit DoP words at the DoP rate, in its session."""
+    audio = StreamsAudio(MagicMock())
+    audio.mass.player_queues.queue_data_or_none.return_value = MagicMock(session_id="current")
+    item = _dsd_queue_item()
+    item.streamdetails.buffer = None
+    item.streamdetails.duration = 300
+    item.streamdetails.queue_id = item.queue_id
+
+    async def _no_audio(*_args: object, **_kwargs: object) -> AsyncGenerator[bytes]:
+        chunks: tuple[bytes, ...] = ()
+        for chunk in chunks:
+            yield chunk
+
+    with patch("music_assistant.controllers.streams.audio.get_dop_stream", _no_audio):
+        async for _ in audio._get_dsd_queue_item_stream(
+            item, _pcm_format(176400), 0, True, session_id="flow-session"
+        ):
+            pass
+
+    audio.mass.streams.audio_processing.update_item_dsd.assert_called_once_with(
+        queue_id=item.queue_id,
+        session_id="flow-session",
+        queue_item_id=item.queue_item_id,
+        dsd_format=dop_details_format(176400),
+    )

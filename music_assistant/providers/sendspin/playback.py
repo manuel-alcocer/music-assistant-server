@@ -20,7 +20,12 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import CONF_OUTPUT_CHANNELS
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import iter_pcm_slices
-from music_assistant.helpers.dsd import DSD_WORD_BITS, dsd_idle_words, native_dsd_flow_format
+from music_assistant.helpers.dsd import (
+    DSD_WORD_BITS,
+    dsd_idle_words,
+    native_dsd_flow_format,
+    native_dsd_output_format,
+)
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.player import PlayerMedia
@@ -1261,8 +1266,9 @@ class SendspinPlaybackSession:
 
     def _read_pipeline_config(self, player_id: str) -> _PipelineConfig:
         """Read MA config and determine if member needs a dedicated DSP channel."""
-        if self._dsd_word_rate is not None:
+        if (word_rate := self._dsd_word_rate) is not None:
             # native DSD is never filtered: DSP or channel mapping already ruled it out
+            self._publish_native_dsd_output(player_id, word_rate)
             return _PipelineConfig(
                 requires_transform=False, output_channels="stereo", filter_params=()
             )
@@ -1308,6 +1314,31 @@ class SendspinPlaybackSession:
             requires_transform=requires_transform,
             output_channels=output_channels,
             filter_params=filter_params,
+        )
+
+    def _publish_native_dsd_output(self, player_id: str, word_rate: int) -> None:
+        """
+        Publish the output of a player that receives this session's native DSD.
+
+        The words pass through untouched (no filters are ever applied to them), so the
+        plan only describes the path: the player's DSP state and the DSD it receives.
+        """
+        if self._queue_id is None or self._queue_session_id is None:
+            return
+        try:
+            output_plan = self.player.mass.streams.audio.get_player_output_plan(
+                player_id,
+                self._pcm_format,
+                native_dsd_output_format(word_rate),
+                handoff_format=self._pcm_format,
+            )
+        except Exception:
+            return
+        self.player.mass.streams.audio_processing.update_output(
+            output_plan.output_details.player_ids[0],
+            output_plan,
+            queue_id=self._queue_id,
+            session_id=self._queue_session_id,
         )
 
     def _get_start_streamdetails(self, media: PlayerMedia) -> StreamDetails | None:

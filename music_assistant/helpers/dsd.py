@@ -132,6 +132,57 @@ def is_native_dsd_format(audio_format: AudioFormat | None) -> bool:
     )
 
 
+def native_dsd_output_format(word_rate: int) -> AudioFormat:
+    """
+    Return the format a player receives native DSD in, for the audio processing details.
+
+    The player gets the DSD_U32_BE words themselves (Sendspin codec ``dsd``): 32 DSD bits
+    per channel and frame, oldest bit first, at the word rate.
+
+    :param word_rate: The DSD rate / 32.
+    """
+    return AudioFormat(
+        content_type=ContentType.DSD_MSBF,
+        codec_type=ContentType.DSD_MSBF,
+        sample_rate=word_rate,
+        bit_depth=DSD_WORD_BITS,
+        channels=2,
+    )
+
+
+def dop_details_format(dop_rate: int) -> AudioFormat:
+    """
+    Return the format that describes a DoP stream in the audio processing details.
+
+    DoP carries 16 DSD bits per channel in the low bits of 24-bit PCM words at the DoP rate
+    (DSD rate / 16). Like `native_dsd_flow_format`, the DSF codec type tells the DSD payload
+    apart from real PCM. This format only describes the stream: it never carries audio.
+
+    :param dop_rate: The DoP rate (DSD rate / 16).
+    """
+    return AudioFormat(
+        content_type=ContentType.PCM_S24LE,
+        codec_type=_NATIVE_DSD_CODEC_TYPE,
+        sample_rate=dop_rate,
+        bit_depth=24,
+        channels=2,
+    )
+
+
+def is_dsd_payload_format(audio_format: AudioFormat | None) -> bool:
+    """
+    Return whether a format carries DSD bits in PCM frames (native DSD words or DoP).
+
+    :param audio_format: The format to check, see `native_dsd_flow_format` and
+        `dop_details_format`.
+    """
+    return (
+        audio_format is not None
+        and audio_format.codec_type == _NATIVE_DSD_CODEC_TYPE
+        and audio_format.content_type.is_pcm()
+    )
+
+
 def dsd_idle_words(frames: int, channels: int = 2) -> bytes:
     """
     Return native DSD idle (the 0x69 pattern) for the given number of frames.
