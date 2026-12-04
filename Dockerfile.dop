@@ -4,18 +4,36 @@
 # Overlays only the patched (pure Python) modules on the official image, so the
 # result is valid for every architecture the upstream image is built for.
 #
-# Build (from this repo), with the two extra build contexts:
+# Build (from this repo). By default the patched aiosendspin and frontend are fetched
+# from GitHub (see the "aiosendspin" and "frontend" stages below):
 #   docker buildx build -f Dockerfile.dop --platform linux/amd64,linux/arm64 \
-#     --build-context frontend=$HOME/git/music-assistant-frontend/music_assistant_frontend \
-#     --build-context aiosendspin=$HOME/git/aiosendspin \
-#     -t registry.k.alcocer.net/music-assistant-server:2.10.13-dsd3 --push .
+#     -t <registry>/music-assistant-server:2.10.13-dsd --push .
+#
+# To build from local checkouts instead, override those stages with build contexts:
+#     --build-context aiosendspin=<aiosendspin checkout> \
+#     --build-context frontend=<frontend checkout>/music_assistant_frontend
 ARG BASE_IMAGE=ghcr.io/music-assistant/server:2.10.13
+
+# aiosendspin with the native "dsd" codec (fork branch feat/native-dsd).
+FROM scratch AS aiosendspin
+ADD https://github.com/manuel-alcocer/aiosendspin.git#feat/native-dsd /
+
+# Frontend with the DSD pipeline view and the Crystalizer editor (fork branch
+# feat/dsd-pipeline-view-post4, off 2.17.297.post4). Built on the build host only.
+FROM --platform=$BUILDPLATFORM node:22-slim AS frontend-build
+ADD https://github.com/manuel-alcocer/frontend.git#feat/dsd-pipeline-view-post4 /src
+WORKDIR /src
+RUN corepack enable && pnpm install --frozen-lockfile && pnpm build
+
+FROM scratch AS frontend
+COPY --from=frontend-build /src/music_assistant_frontend /
+
 FROM ${BASE_IMAGE}
 
 ARG SITE_PACKAGES=/app/venv/lib/python3.14/site-packages
 ARG MA_PKG=${SITE_PACKAGES}/music_assistant
 
-# aiosendspin with the native "dsd" codec: ~/git/aiosendspin, branch feat/native-dsd
+# aiosendspin with the native "dsd" codec, from the "aiosendspin" stage
 # (10.2.2 + native DSD, versioned 10.2.2+dsd1, which the Sendspin manifest pins so Music
 # Assistant does not reinstall the upstream release at start-up). Only the package sources
 # are taken from the context; its dependencies are unchanged since 10.2.1.
@@ -42,10 +60,7 @@ COPY music_assistant/providers/sendspin/strings.json ${MA_PKG}/providers/sendspi
 COPY music_assistant/translations/en.json ${MA_PKG}/translations/en.json
 COPY music_assistant/helpers/dsp.py ${MA_PKG}/helpers/dsp.py
 
-# Crystalizer DSP filter: patched models package + frontend built from
-# ~/git/music-assistant-frontend, branch feat/dsd-pipeline-view-post4 (off 2.17.297.post4).
-# Pass its build output with
-#   --build-context frontend=<frontend repo>/music_assistant_frontend
+# Crystalizer DSP filter: patched models package + the frontend from the "frontend" stage.
 COPY overlay/music_assistant_models/dsp.py ${SITE_PACKAGES}/music_assistant_models/dsp.py
 RUN rm -rf ${SITE_PACKAGES}/music_assistant_frontend
 COPY --from=frontend . ${SITE_PACKAGES}/music_assistant_frontend
